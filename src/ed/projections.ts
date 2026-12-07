@@ -29,7 +29,6 @@ export function projectUser(user: User, includePrivate = false): JsonObject {
   const result: JsonObject = { id: user.id, name: user.name };
   setNonEmpty(result, "courseRole", user.courseRole);
   setNonEmpty(result, "role", user.role);
-  setNonEmpty(result, "avatar", user.avatar);
   if (includePrivate) {
     setNonEmpty(result, "email", user.email);
   }
@@ -53,10 +52,13 @@ export function projectModule(module: LessonModule, lessonCount: number): JsonOb
   return { id: module.id, name: module.name, lessonCount };
 }
 
-export function projectLessonSummary(lesson: Lesson): JsonObject {
+export function projectLessonSummary(
+  lesson: Lesson,
+  options: { omitCourseId?: boolean } = {}
+): JsonObject {
   const result: JsonObject = {
     id: lesson.id,
-    courseId: lesson.courseId,
+    ...(options.omitCourseId ? {} : { courseId: lesson.courseId }),
     moduleId: lesson.moduleId,
     title: lesson.title,
   };
@@ -76,7 +78,10 @@ export function projectLessonSummary(lesson: Lesson): JsonObject {
   return result;
 }
 
-export function projectLessonDetail(lesson: Lesson): JsonObject {
+export function projectLessonDetail(
+  lesson: Lesson,
+  options: { includeContent?: boolean } = {}
+): JsonObject {
   const result = projectLessonSummary(lesson);
   setNonEmpty(result, "outline", lesson.outline);
   setNonEmpty(result, "lockedAt", normalizeTimestamp(lesson.lockedAt));
@@ -84,7 +89,10 @@ export function projectLessonDetail(lesson: Lesson): JsonObject {
   setNonEmpty(result, "createdAt", normalizeTimestamp(lesson.createdAt));
   setNonEmpty(result, "updatedAt", normalizeTimestamp(lesson.updatedAt));
   if (lesson.slides.length > 0) {
-    result.slides = lesson.slides.map((slide) => projectSlide(slide, { omitParents: true }));
+    const omitContent = options.includeContent === false;
+    result.slides = lesson.slides.map((slide) =>
+      projectSlide(slide, { omitContent, omitParents: true })
+    );
   }
   return result;
 }
@@ -102,7 +110,7 @@ export function projectGrade(grade: Grade): JsonObject {
 // Lesson detail nests slides under their lesson, so it drops the redundant parent IDs.
 export function projectSlide(
   slide: LessonSlide,
-  options: { omitParents?: boolean } = {}
+  options: { omitContent?: boolean; omitParents?: boolean } = {}
 ): JsonObject {
   const result: JsonObject = { id: slide.id };
   if (!options.omitParents) {
@@ -113,7 +121,9 @@ export function projectSlide(
   setNonEmpty(result, "title", slide.title);
   setNonEmpty(result, "type", slide.type);
   setNonEmpty(result, "status", slide.status);
-  setNonEmpty(result, "content", slide.content);
+  if (!options.omitContent) {
+    setNonEmpty(result, "content", slide.content);
+  }
   setNonEmpty(result, "fileUrl", slide.fileUrl);
   setTrue(result, "hidden", slide.isHidden);
   return result;
@@ -152,14 +162,17 @@ export function projectQuestionResponse(response: LessonQuestionResponse): JsonO
   return result;
 }
 
-export function projectThreadSummary(thread: Thread): JsonObject {
+export function projectThreadSummary(
+  thread: Thread,
+  options: { omitCourseId?: boolean } = {}
+): JsonObject {
   const result: JsonObject = {
     id: thread.id,
     number: thread.number,
     title: thread.title,
     type: thread.type,
     category: thread.category,
-    courseId: thread.courseId,
+    ...(options.omitCourseId ? {} : { courseId: thread.courseId }),
   };
   setNonEmpty(result, "subcategory", thread.subcategory);
   setNonEmpty(result, "createdAt", normalizeTimestamp(thread.createdAt));
@@ -177,11 +190,15 @@ export function projectThreadDetail(
   const result: JsonObject = {
     ...projectThreadSummary(thread),
     userId: thread.userId,
-    isStarred: thread.isStarred,
-    isWatched: thread.isWatched,
-    vote: thread.vote,
     document: thread.document,
   };
+  setTrue(result, "isStarred", thread.isStarred);
+  if (thread.isWatched !== null) {
+    result.isWatched = thread.isWatched;
+  }
+  if (thread.vote !== 0) {
+    result.vote = thread.vote;
+  }
   if (options.includeHtml) {
     setNonEmpty(result, "content", thread.content);
   }

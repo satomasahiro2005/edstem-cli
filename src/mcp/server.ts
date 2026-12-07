@@ -1,5 +1,6 @@
 import { McpServer, type AuthInfo } from "@modelcontextprotocol/server";
 import {
+  getUiCapability,
   RESOURCE_MIME_TYPE,
   registerAppResource,
   registerAppTool,
@@ -59,16 +60,12 @@ const TEACH_PROMPT_SCHEMA = z.object({
 
 const FORUM_CATCHUP_SCHEMA = z.object({
   courseId: COURSE_REFERENCE,
-  days: z.number().int().min(1).max(60).optional().default(14).describe(
-    "How many days back to look; defaults to 14."
-  ),
+  days: z.number().int().min(1).max(60).optional().default(14).describe("Days to look back (1-60, default 14)."),
 });
 
 const THREAD_ACTIVITY_SCHEMA = z.object({
   courseId: COURSE_REFERENCE,
-  weeks: z.number().int().min(1).max(26).optional().default(12).describe(
-    "How many weeks back to chart; defaults to 12."
-  ),
+  weeks: z.number().int().min(1).max(26).optional().default(12).describe("Weeks to chart (1-26, default 12)."),
 });
 
 const LESSON_PROGRESS_SCHEMA = z.object({ courseId: COURSE_REFERENCE });
@@ -76,22 +73,16 @@ const LESSON_PROGRESS_SCHEMA = z.object({ courseId: COURSE_REFERENCE });
 const LESSON_GUIDE_SCHEMA = z.object({
   lessonId: LESSON_ID,
   quiz: z.array(z.object({
-    answer: z.number().int().min(0).describe("Zero-based index of the correct option."),
-    options: z.array(z.string().trim().min(1).max(200)).min(2).max(5).describe(
-      "Two to five answer choices, shown in this order."
-    ),
-    question: z.string().trim().min(1).max(400).describe("The question, in one or two sentences."),
-    section: z.number().int().min(0).describe("Zero-based index of the section this question tests."),
-    why: z.string().trim().min(1).max(300).describe("One line on why the answer is right."),
-  })).max(8).optional().default([]).describe(
-    "Practice questions you wrote; never the lesson's own Ed quiz questions."
-  ),
+    answer: z.number().int().min(0).describe("Zero-based correct option index."),
+    options: z.array(z.string().trim().min(1).max(200)).min(2).max(5).describe("2-5 answer choices."),
+    question: z.string().trim().min(1).max(400).describe("Practice question (1-2 sentences)."),
+    section: z.number().int().min(0).describe("Zero-based section index tested."),
+    why: z.string().trim().min(1).max(300).describe("One-line explanation."),
+  })).max(8).optional().default([]).describe("Original practice questions (never Ed's own quiz questions)."),
   sections: z.array(z.object({
-    points: z.array(z.string().trim().min(1).max(300)).min(1).max(5).describe(
-      "Two to four short key points, each a full sentence."
-    ),
-    title: z.string().trim().min(1).max(80).describe("Short section heading."),
-  })).min(1).max(8).describe("The guide, in teaching order."),
+    points: z.array(z.string().trim().min(1).max(300)).min(1).max(5).describe("2-4 short key points."),
+    title: z.string().trim().min(1).max(80).describe("Section heading."),
+  })).min(1).max(8).describe("Guide sections in teaching order."),
 });
 
 export interface McpToolContext {
@@ -112,8 +103,8 @@ export interface EdMcpRuntime {
   ) => { extra?: Record<string, unknown>; message: string; type: string } | undefined;
   onAuthExpired?: (context: McpToolContext) => void | Promise<void>;
   onMutation?: (context: McpToolContext, client: EdClient) => void | Promise<void>;
-  /** Register the interactive show_* tools; defaults to true. */
-  widgets?: boolean;
+  /** Register interactive show_* tools: true (default), false, or "auto" (expose in tools/list only to UI-capable clients). */
+  widgets?: boolean | "auto";
 }
 
 const WIDGET_URI = "ui://edstem/widget.html";
@@ -133,34 +124,152 @@ const SERVER_INSTRUCTIONS = [
   "Use list_* and read_* instead when the user asks for plain text or you need specific fields.",
 ].join(" ");
 
-const cachedToolsListByWidgets = new Map<boolean, unknown>();
+type ListedTool = {
+  inputSchema?: Record<string, unknown>;
+  name: string;
+  [key: string]: unknown;
+};
 
-function memoizeToolsList(server: McpServer, widgets: boolean): void {
+type ToolsListResult = {
+  tools: ListedTool[];
+  [key: string]: unknown;
+};
+
+const WRITE_TOOL_NAMES = new Set<string>(
+  OPERATION_SPECS.filter((spec) => spec.mode !== "read").map((spec) => spec.operation.name)
+);
+const POST_TOOL_NAMES = new Set<string>(
+  OPERATION_SPECS.filter((spec) => spec.mode === "post").map((spec) => spec.operation.name)
+);
+
+const cachedBaseToolsList = new Map<boolean, ToolsListResult>();
+const cachedFilteredToolsList = new Map<string, ToolsListResult>();
+
+function stripSchemaNoise(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map(stripSchemaNoise);
+  }
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+  const record = node as Record<string, unknown>;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "$schema") continue;
+    if (key === "maximum" && value === Number.MAX_SAFE_INTEGER) continue;
+    if (key === "minimum" && value === Number.MIN_SAFE_INTEGER) continue;
+    cleaned[key] = stripSchemaNoise(value);
+  }
+  return cleaned;
+}
+
+function cleanToolsListResult(raw: ToolsListResult): ToolsListResult {
+  return {
+    ...raw,
+    tools: raw.tools.map((tool) => ({
+      ...tool,
+      ...(tool.inputSchema ? { inputSchema: stripSchemaNoise(tool.inputSchema) as Record<string, unknown> } : {}),
+    })),
+  };
+}
+
+function filterToolsListResult(
+  base: ToolsListResult,
+  hasWidgetTools: boolean,
+  allowWrite: boolean,
+  allowPost: boolean,
+  showWidgets: boolean
+): ToolsListResult {
+  const key = `${hasWidgetTools}:${allowWrite}:${allowPost}:${showWidgets}`;
+  const cached = cachedFilteredToolsList.get(key);
+  if (cached) return cached;
+  const filtered: ToolsListResult = {
+    ...base,
+    tools: base.tools.filter((tool) => {
+      if (!showWidgets && tool.name.startsWith("show_")) return false;
+      if (!allowWrite && WRITE_TOOL_NAMES.has(tool.name)) return false;
+      if (!allowPost && POST_TOOL_NAMES.has(tool.name)) return false;
+      return true;
+    }),
+  };
+  cachedFilteredToolsList.set(key, filtered);
+  return filtered;
+}
+
+function shouldShowWidgets(server: McpServer, widgetsMode: boolean | "auto"): boolean {
+  if (widgetsMode === true) return true;
+  if (widgetsMode === false) return false;
+  const uiCapability = getUiCapability(server.server.getClientCapabilities());
+  return Boolean(uiCapability?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
+}
+
+function memoizeToolsList(
+  server: McpServer,
+  runtime: EdMcpRuntime,
+  widgetsMode: boolean | "auto"
+): void {
+  const hasWidgetTools = widgetsMode !== false;
   const internal = server.server as unknown as {
     _requestHandlers?: Map<string, (...args: unknown[]) => unknown>;
   };
   const original = internal._requestHandlers?.get("tools/list");
-  if (typeof original !== "function") return;
-  internal._requestHandlers!.set("tools/list", (...args: unknown[]) => {
-    const cached = cachedToolsListByWidgets.get(widgets);
-    if (cached !== undefined) return cached;
-    const result = original(...args);
-    if (result && typeof (result as Promise<unknown>).then === "function") {
-      return (result as Promise<unknown>).then((resolved) => {
-        cachedToolsListByWidgets.set(widgets, resolved);
-        return resolved;
+  if (typeof original === "function") {
+    const projectForRequest = (base: ToolsListResult, extra: McpToolContext): ToolsListResult => {
+      const allowWrite = runtime.canWrite(extra);
+      const allowPost = allowWrite && (runtime.canPost ?? runtime.canWrite)(extra);
+      const showWidgets = shouldShowWidgets(server, widgetsMode);
+      return filterToolsListResult(base, hasWidgetTools, allowWrite, allowPost, showWidgets);
+    };
+
+    internal._requestHandlers!.set("tools/list", (...args: unknown[]) => {
+      const extra = (args[1] ?? {}) as McpToolContext;
+      const cached = cachedBaseToolsList.get(hasWidgetTools);
+      if (cached !== undefined) {
+        return projectForRequest(cached, extra);
+      }
+      const result = original(...args);
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        return (result as Promise<ToolsListResult>).then((resolved) => {
+          const cleaned = cleanToolsListResult(resolved);
+          cachedBaseToolsList.set(hasWidgetTools, cleaned);
+          return projectForRequest(cleaned, extra);
+        });
+      }
+      const cleaned = cleanToolsListResult(result as ToolsListResult);
+      cachedBaseToolsList.set(hasWidgetTools, cleaned);
+      return projectForRequest(cleaned, extra);
+    });
+  }
+
+  // In "auto" mode, gate widget-dependent prompts (teach_lesson) on the same UI capability
+  // as show_* widget tools so non-UI clients never see prompts that require hidden tools.
+  if (widgetsMode === "auto") {
+    const originalPromptsList = internal._requestHandlers?.get("prompts/list");
+    if (typeof originalPromptsList === "function") {
+      const filterPrompts = (resolved: { prompts: Array<{ name: string }> }) => {
+        if (shouldShowWidgets(server, widgetsMode)) return resolved;
+        return {
+          ...resolved,
+          prompts: resolved.prompts.filter((prompt) => prompt.name !== "teach_lesson"),
+        };
+      };
+      internal._requestHandlers!.set("prompts/list", (...args: unknown[]) => {
+        const result = originalPromptsList(...args);
+        if (result && typeof (result as Promise<unknown>).then === "function") {
+          return (result as Promise<{ prompts: Array<{ name: string }> }>).then(filterPrompts);
+        }
+        return filterPrompts(result as { prompts: Array<{ name: string }> });
       });
     }
-    cachedToolsListByWidgets.set(widgets, result);
-    return result;
-  });
+  }
 }
 
 export function createEdMcpServer(runtime: EdMcpRuntime): McpServer {
-  const widgets = runtime.widgets !== false;
+  const widgetsMode: boolean | "auto" = runtime.widgets ?? true;
+  const registerWidgetTools = widgetsMode !== false;
   const server = new McpServer(
     { name: "edstem", version: VERSION },
-    widgets ? { instructions: SERVER_INSTRUCTIONS } : {}
+    widgetsMode === true ? { instructions: SERVER_INSTRUCTIONS } : {}
   );
 
   // Every data tool comes from the Operation catalog that edstem-cli/core publishes.
@@ -194,15 +303,19 @@ export function createEdMcpServer(runtime: EdMcpRuntime): McpServer {
     })
   );
 
-  if (widgets) {
-    registerWidgets(server, runtime);
+  if (registerWidgetTools) {
+    registerWidgets(server, runtime, widgetsMode);
   }
 
-  memoizeToolsList(server, widgets);
+  memoizeToolsList(server, runtime, widgetsMode);
   return server;
 }
 
-function registerWidgets(server: McpServer, runtime: EdMcpRuntime): void {
+function registerWidgets(
+  server: McpServer,
+  runtime: EdMcpRuntime,
+  widgetsMode: boolean | "auto"
+): void {
   // Lazy-load the 528 KB bundled widget HTML only when an MCP App host actually reads it.
   registerAppResource(
     server,
@@ -226,7 +339,10 @@ function registerWidgets(server: McpServer, runtime: EdMcpRuntime): void {
     },
     ({ courseId, lesson }) => ({
       messages: [{
-        content: { text: teachPrompt(courseId, lesson), type: "text" as const },
+        content: {
+          text: teachPrompt(courseId, lesson, shouldShowWidgets(server, widgetsMode)),
+          type: "text" as const,
+        },
         role: "user" as const,
       }],
     })
@@ -301,15 +417,19 @@ function widgetResult(result: WidgetResult): ToolResult {
   return { _meta: { [WIDGET_VIEW_KEY]: result.view }, content: [{ type: "text", text: result.text }] };
 }
 
-function teachPrompt(courseId: string, lesson: string): string {
+function teachPrompt(courseId: string, lesson: string, useWidget = true): string {
+  const step3 = useWidget
+    ? "3. Call show_lesson_guide with 3 to 6 sections of 2 to 4 short points in teaching order, and 3 to 6 " +
+      "multiple-choice practice questions you wrote yourself, each tied to the section it tests."
+    : "3. Present a clear step-through Markdown guide with 3 to 6 sections of 2 to 4 short points in teaching " +
+      "order, followed by 3 to 6 multiple-choice practice questions you wrote yourself, each tied to the section it tests.";
   return [
     `Teach me "${lesson}" from course ${courseId}.`,
     "",
     `1. Call list_lessons with courseId=${courseId} and pick the lesson whose title or module best matches; ` +
       "if several match, prefer the unfinished one that opened first.",
     "2. Call read_lesson on it.",
-    "3. Call show_lesson_guide with 3 to 6 sections of 2 to 4 short points in teaching order, and 3 to 6 " +
-      "multiple-choice practice questions you wrote yourself, each tied to the section it tests.",
+    step3,
     "Never copy, answer or hint at the lesson's own Ed quiz questions; Ed marks them.",
     "Afterwards say one line and let me work through it.",
   ].join("\n");
@@ -408,9 +528,19 @@ function jsonError(type: string, message: string, extra: Record<string, unknown>
 }
 
 function fileLinksResult(files: LessonFile[]): ToolResult {
+  // Omit url/mediaType/slideTitle from text JSON because every resource_link carries them verbatim.
+  const compact = files.map((file) => {
+    const entry: Record<string, unknown> = { filename: file.filename };
+    if (file.slideId !== undefined) entry.slideId = file.slideId;
+    if (file.slideIndex !== undefined) entry.slideIndex = file.slideIndex;
+    if (file.source !== undefined) entry.source = file.source;
+    if (file.threadId !== undefined) entry.threadId = file.threadId;
+    if (file.commentId !== undefined) entry.commentId = file.commentId;
+    return entry;
+  });
   return {
     content: [
-      { type: "text", text: JSON.stringify(files) },
+      { type: "text", text: JSON.stringify(compact) },
       ...files.map((file) => ({
         description: file.slideTitle ||
           (file.threadId ? `Thread ${file.threadId} file` : `Lesson ${file.lessonId} file`),
