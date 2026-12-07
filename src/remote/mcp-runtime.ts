@@ -1,13 +1,57 @@
-import { EdClient } from "../ed/client.js";
-import { createEdMcpServer, type EdMcpRuntime, type McpToolContext } from "../mcp/server.js";
+import type { McpServer } from "@modelcontextprotocol/server";
+
+import { createMemoryReadCache, EdApiError, EdClient, type EdCacheTtls } from "../ed/client.js";
+import {
+  createEdMcpServer,
+  type EdMcpRuntime,
+  type McpToolContext,
+} from "../mcp/server.js";
 import {
   EdNotConnectedError,
   EdReconnectRequiredError,
 } from "./credentials/service.js";
 import type { Runtime } from "./runtime.js";
 
-export function createRemoteMcpServer(runtime: Runtime) {
-  const adapter: EdMcpRuntime = {
+const CLIENT_CACHE_TTL_MS = 120_000;
+const USER_CACHE_TTL_MS = 30_000;
+const CLIENT_CACHE_MAX_ENTRIES = 1_000;
+const READ_CACHE_MAX_ENTRIES = 64;
+
+const REMOTE_READ_CACHE_TTLS: EdCacheTtls = {
+  attempts: 30_000,
+  lesson: 30_000,
+  lessons: 30_000,
+  marking: 30_000,
+  thread: 15_000,
+  threads: 15_000,
+  user: USER_CACHE_TTL_MS,
+};
+
+interface CachedRemoteClient {
+  client: EdClient;
+  expiresAt: number;
+  revision: number;
+}
+
+interface RuntimeClientCache {
+  adapter?: EdMcpRuntime;
+  byUser: Map<number, CachedRemoteClient>;
+  devClient?: EdClient;
+}
+
+const runtimeCaches = new WeakMap<Runtime, RuntimeClientCache>();
+
+function getRuntimeCache(runtime: Runtime): RuntimeClientCache {
+  let cache = runtimeCaches.get(runtime);
+  if (!cache) {
+    cache = { byUser: new Map() };
+    runtimeCaches.set(runtime, cache);
+  }
+  return cache;
+}
+
+function buildRemoteAdapter(runtime: Runtime, cache: RuntimeClientCache): EdMcpRuntime {
+  return {
     authErrorExtra: () => ({
       reconnect_url: new URL("/reconnect", runtime.config.publicBaseUrl).toString(),
     }),
@@ -21,20 +65,54 @@ export function createRemoteMcpServer(runtime: Runtime) {
     getClient: (context) => {
       const userId = getUserId(context);
       if (userId !== undefined) {
-        return new EdClient({
+        const revision = runtime.credentials.getRevision(userId);
+        const now = Date.now();
+        const cached = cache.byUser.get(userId);
+        if (cached && cached.revision === revision && cached.expiresAt > now) {
+          return cached.client;
+        }
+        cache.byUser.delete(userId);
+        const token = runtime.credentials.getDecryptedEdToken(userId);
+        const client = new EdClient({
           apiBaseUrl: runtime.config.apiBaseUrl,
-          token: runtime.credentials.getDecryptedEdToken(userId),
+          readCache: createMemoryReadCache(READ_CACHE_MAX_ENTRIES),
+          readCacheTtls: REMOTE_READ_CACHE_TTLS,
+          token,
+          userCacheTtlMs: USER_CACHE_TTL_MS,
         });
+        if (cache.byUser.size >= CLIENT_CACHE_MAX_ENTRIES) {
+          const oldest = cache.byUser.keys().next();
+          if (!oldest.done) cache.byUser.delete(oldest.value);
+        }
+        cache.byUser.set(userId, {
+          client,
+          expiresAt: now + CLIENT_CACHE_TTL_MS,
+          revision,
+        });
+        return client;
       }
       if (runtime.config.devEdApiToken) {
-        return new EdClient({
+        cache.devClient ??= new EdClient({
           apiBaseUrl: runtime.config.apiBaseUrl,
+          readCache: createMemoryReadCache(READ_CACHE_MAX_ENTRIES),
+          readCacheTtls: REMOTE_READ_CACHE_TTLS,
           token: runtime.config.devEdApiToken,
+          userCacheTtlMs: USER_CACHE_TTL_MS,
         });
+        return cache.devClient;
       }
       throw new EdNotConnectedError();
     },
-    mapError: (error) => {
+    mapError: (error, context) => {
+      if (error instanceof EdApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+        const userId = getUserId(context);
+        if (userId !== undefined) {
+          cache.byUser.delete(userId);
+        } else {
+          cache.devClient = undefined;
+        }
+        return undefined;
+      }
       if (error instanceof EdNotConnectedError) {
         return { message: error.message, type: "EDSTEM_NOT_CONNECTED" };
       }
@@ -50,11 +128,26 @@ export function createRemoteMcpServer(runtime: Runtime) {
     onAuthExpired: (context) => {
       const userId = getUserId(context);
       if (userId !== undefined) {
+        cache.byUser.delete(userId);
         runtime.credentials.markInvalid(userId);
+      } else {
+        cache.devClient = undefined;
       }
     },
+    onMutation: async (_context, client) => {
+      await client.invalidateCache();
+    },
   };
-  return createEdMcpServer(adapter);
+}
+
+/**
+ * Create a fresh, isolated McpServer per request backed by the runtime's shared
+ * per-user EdClient and short-TTL read cache.
+ */
+export function createRemoteMcpServer(runtime: Runtime): McpServer {
+  const cache = getRuntimeCache(runtime);
+  cache.adapter ??= buildRemoteAdapter(runtime, cache);
+  return createEdMcpServer(cache.adapter);
 }
 
 function getUserId(context: McpToolContext): number | undefined {

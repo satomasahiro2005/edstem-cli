@@ -325,6 +325,104 @@ describe("Cloudflare Worker token verification cache", () => {
     const afterEviction = await fetchWorker(listToolsRequest("revoked-token"), env);
     expect(afterEviction.status).toBe(401);
   });
+
+  it("reuses UserWithCourses from verifyEdToken on cold tool calls without a second /api/user request", async () => {
+    const fakeEd = await startFakeEdServer([edUser("cold-single-fetch-token")]);
+    cleanups.push(fakeEd.close);
+    const verifications = countUserFetches(cleanups);
+    const env = { ED_API_BASE_URL: fakeEd.baseUrl };
+
+    const res = await fetchWorker(
+      modernRequest(
+        "tools/call",
+        {
+          _meta: CLIENT_META,
+          arguments: { includeArchived: false },
+          name: "list_courses"
+        },
+        {
+          Authorization: "Bearer cold-single-fetch-token",
+          "Mcp-Name": "list_courses"
+        }
+      ),
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(verifications.count).toBe(1);
+  });
+
+  it("isolates verified token cache entries by ED_API_BASE_URL across regions", async () => {
+    const fakeEdA = await startFakeEdServer([edUser("region-scoped-token", 101)]);
+    const fakeEdB = await startFakeEdServer([edUser("other-region-token", 202)]);
+    cleanups.push(fakeEdA.close, fakeEdB.close);
+
+    // Valid on region A -> cached under region A's apiBaseUrl
+    const okA = await fetchWorker(listToolsRequest("region-scoped-token"), { ED_API_BASE_URL: fakeEdA.baseUrl });
+    expect(okA.status).toBe(200);
+
+    // Same token against region B (where it is invalid) MUST NOT hit region A's cache!
+    const failB = await fetchWorker(listToolsRequest("region-scoped-token"), { ED_API_BASE_URL: fakeEdB.baseUrl });
+    expect(failB.status).toBe(401);
+  });
+
+  it("attaches CORS headers alongside WWW-Authenticate on early 401 responses", async () => {
+    const res = await fetchWorker(
+      modernRequest("tools/list", { _meta: CLIENT_META }, { Origin: "https://app.example.com" }),
+      { ED_API_BASE_URL: "https://edstem.org/api/" }
+    );
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toContain("Bearer");
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
+
+    const restricted = await fetchWorker(
+      modernRequest("tools/list", { _meta: CLIENT_META }, { Origin: "https://allowed.example.com" }),
+      { ED_API_BASE_URL: "https://edstem.org/api/", MCP_ALLOWED_ORIGIN_HOSTNAMES: "allowed.example.com" }
+    );
+    expect(restricted.status).toBe(401);
+    expect(restricted.headers.get("access-control-allow-origin")).toBe("https://allowed.example.com");
+
+    const blocked = await fetchWorker(
+      modernRequest("tools/list", { _meta: CLIENT_META }, { Origin: "https://evil.example.com" }),
+      { ED_API_BASE_URL: "https://edstem.org/api/", MCP_ALLOWED_ORIGIN_HOSTNAMES: "allowed.example.com" }
+    );
+    expect(blocked.status).toBe(401);
+    expect(blocked.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Extension wildcard allowlists (moz-extension://*, chrome-extension://*) must match preflight on early 401/503
+    const mozExt401 = await fetchWorker(
+      modernRequest("tools/list", { _meta: CLIENT_META }, { Origin: "moz-extension://1234-abcd" }),
+      {
+        ED_API_BASE_URL: "https://edstem.org/api/",
+        MCP_ALLOWED_ORIGIN_HOSTNAMES: "moz-extension://*,chrome-extension://*",
+      }
+    );
+    expect(mozExt401.status).toBe(401);
+    expect(mozExt401.headers.get("www-authenticate")).toContain("Bearer");
+    expect(mozExt401.headers.get("access-control-allow-origin")).toBe("moz-extension://1234-abcd");
+    expect(mozExt401.headers.get("vary")).toContain("Origin");
+
+    const brokenEd = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("upstream down", { status: 500 });
+      }
+    });
+    cleanups.push(async () => { brokenEd.stop(true); });
+    const chromeExt503 = await fetchWorker(
+      modernRequest(
+        "tools/list",
+        { _meta: CLIENT_META },
+        { Authorization: "Bearer some-token", Origin: "chrome-extension://ghijklmnop" }
+      ),
+      {
+        ED_API_BASE_URL: `http://127.0.0.1:${brokenEd.port}/api/`,
+        MCP_ALLOWED_ORIGIN_HOSTNAMES: "moz-extension://*,chrome-extension://*",
+      }
+    );
+    expect(chromeExt503.status).toBe(503);
+    expect(chromeExt503.headers.get("access-control-allow-origin")).toBe("chrome-extension://ghijklmnop");
+  });
 });
 
 function edUser(token: string, id = 101) {
